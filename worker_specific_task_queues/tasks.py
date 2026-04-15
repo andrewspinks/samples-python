@@ -6,10 +6,10 @@ from pathlib import Path
 
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
-
+from temporalio.exceptions import ActivityError
 
 def _get_delay_secs() -> float:
-    return 3
+    return 10
 
 
 def _get_local_path() -> Path:
@@ -96,6 +96,14 @@ async def clean_up_file_from_worker_filesystem(path: str) -> None:
     delete_file(path)
 
 
+MAX_ATTEMPTS = 5
+
+# scheduleToClose covers the full lifetime of a worker-pinned activity. When the
+# worker goes away this timeout fires, signalling to the
+# workflow that it should pick a fresh worker and restart the sequence.
+SCHEDULE_TO_CLOSE = timedelta(minutes=1)
+START_TO_CLOSE = timedelta(seconds=30)
+
 @workflow.defn
 class FileProcessing:
     @workflow.run
@@ -108,43 +116,58 @@ class FileProcessing:
         the same file on disk. The activities download the file, do some processing
         task on the file, and clean up the file.
         """
-        workflow.logger.info("Searching for available worker")
-        unique_worker_task_queue = await workflow.execute_activity(
-            activity=get_available_task_queue,
-            start_to_close_timeout=timedelta(seconds=10),
-        )
-        workflow.logger.info(f"Matching workflow to worker {unique_worker_task_queue}")
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                workflow.logger.info("Searching for available worker")
+                unique_worker_task_queue = await workflow.execute_activity(
+                    activity=get_available_task_queue,
+                    start_to_close_timeout=timedelta(seconds=10),
+                )
+                workflow.logger.info(f"Matching workflow to worker {unique_worker_task_queue}")
 
-        download_params = DownloadObj(
-            url="http://temporal.io",
-            unique_worker_id=unique_worker_task_queue,
-            workflow_uuid=str(workflow.uuid4()),
-        )
+                download_params = DownloadObj(
+                    url="http://temporal.io",
+                    unique_worker_id=unique_worker_task_queue,
+                    workflow_uuid=str(workflow.uuid4()),
+                )
 
-        download_path = await workflow.execute_activity(
-            download_file_to_worker_filesystem,
-            download_params,
-            start_to_close_timeout=timedelta(seconds=10),
-            task_queue=unique_worker_task_queue,
-        )
+                download_path = await workflow.execute_activity(
+                    download_file_to_worker_filesystem,
+                    download_params,
+                    schedule_to_close_timeout=SCHEDULE_TO_CLOSE,
+                    start_to_close_timeout=START_TO_CLOSE,
+                    task_queue=unique_worker_task_queue,
+                )
 
-        checksum = "failed execution"  # Sentinel value
-        try:
-            checksum = await workflow.execute_activity(
-                work_on_file_in_worker_filesystem,
-                download_path,
-                start_to_close_timeout=timedelta(seconds=10),
-                retry_policy=RetryPolicy(
-                    maximum_attempts=1,
-                    # maximum_interval=timedelta(milliseconds=500),
-                ),
-                task_queue=unique_worker_task_queue,
-            )
-        finally:
-            await workflow.execute_activity(
-                clean_up_file_from_worker_filesystem,
-                download_path,
-                start_to_close_timeout=timedelta(seconds=10),
-                task_queue=unique_worker_task_queue,
-            )
-        return checksum
+                checksum = "failed execution"  # Sentinel value
+                try:
+                    checksum = await workflow.execute_activity(
+                        work_on_file_in_worker_filesystem,
+                        download_path,
+                        schedule_to_close_timeout=SCHEDULE_TO_CLOSE,
+                        start_to_close_timeout=START_TO_CLOSE,
+                        retry_policy=RetryPolicy(
+                            maximum_attempts=1,
+                            # maximum_interval=timedelta(milliseconds=500),
+                        ),
+                        task_queue=unique_worker_task_queue,
+                    )
+                finally:
+                    await workflow.execute_activity(
+                        clean_up_file_from_worker_filesystem,
+                        download_path,
+                        schedule_to_close_timeout=SCHEDULE_TO_CLOSE,
+                        start_to_close_timeout=START_TO_CLOSE,
+                        task_queue=unique_worker_task_queue,
+                    )
+                return checksum
+            except ActivityError as err:
+                if attempt == MAX_ATTEMPTS:
+                    workflow.logger.warn(
+                        f"Final attempt failed, giving up", {"attempt": attempt}
+                    )
+                    raise
+                workflow.logger.error(
+                    f"Attempt {attempt} failed, retrying on a new worker",
+                    {"error": str(err)},
+                )

@@ -19,7 +19,7 @@ async def main():
     # logging.basicConfig(level=logging.INFO)
 
     # Comment line to see non-deterministic functionality
-    random.seed(667)
+    # random.seed(667)
 
     # Create random task queues and build task queue selection function
     task_queue: str = (
