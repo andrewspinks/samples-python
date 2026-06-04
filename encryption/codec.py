@@ -10,10 +10,12 @@ from temporalio.converter import PayloadCodec
 # encrypts new payloads with the single "active" key (see below). When rotating,
 # add the new key here and keep the old key around so that older workflows
 # encrypted with it can still be decoded.
-default_keys: Dict[str, bytes] = {
+all_keys: Dict[str, bytes] = {
     "test-key-id-1": b"test-key-test-key-test-key-test!",
     "test-key-id-2": b"rotation-key-rotation-key-rotati",
 }
+
+default_keys = all_keys
 
 # The key ID used to encrypt new payloads. Change this (while keeping older keys
 # in the registry above) to simulate a key rotation. It can also be overridden
